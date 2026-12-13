@@ -10,7 +10,7 @@ Setup
 3. In OBS, add a Browser source with URL http://localhost:8765/, width 800, height 120. Leave the background transparent.
 
 nowplaying.py
-
+```python
 import asyncio
 import json
 import threading
@@ -126,7 +126,7 @@ if __name__ == "__main__":
     threading.Thread(target=lambda: asyncio.run(poll_loop()), daemon=True).start()
     print(f"Overlay running at http://localhost:{PORT}/  (Ctrl+C to stop)")
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
-
+```
 Troubleshooting
 
 • Nothing shows up: Make sure the player is actually playing and that its media controls are enabled (Windows sometimes hides them if the app is set to not show in the volume flyout). The console prints which source the script is watching, so you can see if it's latching onto the wrong app.
