@@ -2,9 +2,9 @@
 shows the current song titled being played by wmp in your obs stream 
 
 
-#Instructions
+# Instructions
 
-##Setup
+## Setup
 
 1. Install Python 3.10+ on Windows, then run: pip install winsdk
 2. Save the code below as nowplaying.py and run `python nowplaying.py`
@@ -128,7 +128,7 @@ if __name__ == "__main__":
     print(f"Overlay running at http://localhost:{PORT}/  (Ctrl+C to stop)")
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 ```
-##Troubleshooting
+## Troubleshooting
 
 - Nothing shows up: Make sure the player is actually playing and that its media controls are enabled (Windows sometimes hides them if the app is set to not show in the volume flyout). The console prints which source the script is watching, so you can see if it's latching onto the wrong app.
 - Wrong app is picked: Set FILTER to part of the player's app ID and restart the script.
