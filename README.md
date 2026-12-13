@@ -6,7 +6,7 @@ shows the current song titled being played by wmp in your obs stream
 Setup
 
 1. Install Python 3.10+ on Windows, then run: pip install winsdk
-2. Save the code below as nowplaying.py and run python nowplaying.py
+2. Save the code below as nowplaying.py and run `python nowplaying.py`
 3. In OBS, add a Browser source with URL http://localhost:8765/, width 800, height 120. Leave the background transparent.
 
 nowplaying.py
