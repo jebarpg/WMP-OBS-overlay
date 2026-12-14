@@ -13,20 +13,25 @@ Shows the current song titled being played by wmp in your obs stream
 nowplaying.py
 ```python
 
-
 import asyncio
 import json
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
 from winsdk.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 )
 
+# ============================================================
 # Configuration
+# ============================================================
+
 HOST = "127.0.0.1"
 PORT = 8765
+
 POLL_INTERVAL = 1.0
+MANAGER_RETRY_INTERVAL = 5.0
 
 # Application filter:
 # Leave empty ("") to automatically use Windows' current media session.
@@ -41,6 +46,20 @@ POLL_INTERVAL = 1.0
 # Use this if another application keeps taking over the media overlay.
 FILTER = ""
 
+# Reinitialize the media manager after this many consecutive failures.
+MAX_POLL_FAILURES = 3
+
+# Only accept requests addressed to these hosts.
+# Helps prevent DNS rebinding attacks.
+ALLOWED_HOSTS = {
+    f"127.0.0.1:{PORT}",
+    f"localhost:{PORT}",
+}
+
+# ============================================================
+# Shared State
+# ============================================================
+
 state = {
     "title": "",
     "artist": "",
@@ -53,11 +72,39 @@ lock = threading.Lock()
 shutdown_event = threading.Event()
 
 
+def clear_state():
+    """Clear all currently stored media information."""
+    with lock:
+        state.update({
+            "title": "",
+            "artist": "",
+            "album": "",
+            "playing": False,
+            "source": "",
+        })
+
+
+async def wait_or_shutdown(seconds):
+    """
+    Wait for the specified duration, but return immediately
+    when shutdown is requested.
+    """
+    return await asyncio.to_thread(
+        shutdown_event.wait,
+        seconds
+    )
+
+
+# ============================================================
+# Overlay HTML
+# ============================================================
+
 OVERLAY_HTML = """<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+
 <style>
 body {
     margin: 0;
@@ -65,6 +112,7 @@ body {
     font-family: "Segoe UI", sans-serif;
     overflow: hidden;
 }
+
 #card {
     display: inline-flex;
     align-items: center;
@@ -77,12 +125,27 @@ body {
     opacity: 0;
     transition: opacity .4s;
 }
-#card.show { opacity: 1; }
-#icon { font-size: 28px; }
-#t { font-size: 22px; font-weight: 600; }
-#a { font-size: 16px; opacity: .8; }
+
+#card.show {
+    opacity: 1;
+}
+
+#icon {
+    font-size: 28px;
+}
+
+#t {
+    font-size: 22px;
+    font-weight: 600;
+}
+
+#a {
+    font-size: 16px;
+    opacity: .8;
+}
 </style>
 </head>
+
 <body>
 
 <div id="card">
@@ -119,9 +182,11 @@ async function tick() {
             }
 
             card.classList.add("show");
+
         } else {
             card.classList.remove("show");
         }
+
     } catch (e) {
         document.getElementById("card").classList.remove("show");
     }
@@ -136,22 +201,54 @@ tick();
 """
 
 
-def clear_state():
-    with lock:
-        state.update({
-            "title": "",
-            "artist": "",
-            "album": "",
-            "playing": False,
-            "source": "",
-        })
+# ============================================================
+# Windows Media Session
+# ============================================================
+
+async def get_manager():
+    """
+    Keep attempting to initialize Windows' media manager
+    until successful or shutdown is requested.
+    """
+
+    while not shutdown_event.is_set():
+
+        try:
+            manager = await SessionManager.request_async()
+
+            if shutdown_event.is_set():
+                return None
+
+            print("Windows media manager connected.")
+            return manager
+
+        except Exception as e:
+
+            if shutdown_event.is_set():
+                break
+
+            print(
+                f"Media manager unavailable. "
+                f"Retrying in {MANAGER_RETRY_INTERVAL:.0f}s:",
+                e
+            )
+
+            await wait_or_shutdown(MANAGER_RETRY_INTERVAL)
+
+    return None
 
 
 async def pick_session(manager):
+    """
+    Select the current media session or find a session
+    matching the configured application filter.
+    """
+
     if not FILTER:
         return manager.get_current_session()
 
     for session in manager.get_sessions():
+
         source = session.source_app_user_model_id or ""
 
         if FILTER.lower() in source.lower():
@@ -161,20 +258,38 @@ async def pick_session(manager):
 
 
 async def poll_loop():
-    try:
-        manager = await SessionManager.request_async()
-    except Exception as e:
-        print("Media manager initialization failed:", e)
-        clear_state()
-        return
+    """
+    Monitor Windows media sessions.
+
+    Automatically reconnects to the media manager after
+    repeated polling failures.
+    """
+
+    manager = await get_manager()
 
     last_source = None
+    consecutive_failures = 0
 
     while not shutdown_event.is_set():
+
+        # Reinitialize the manager if necessary.
+        if manager is None:
+
+            clear_state()
+
+            manager = await get_manager()
+
+            if manager is None:
+                break
+
+            consecutive_failures = 0
+            last_source = None
+
         try:
             session = await pick_session(manager)
 
             if session:
+
                 props = await session.try_get_media_properties_async()
 
                 playing = (
@@ -191,6 +306,7 @@ async def poll_loop():
                 }
 
             else:
+
                 data = {
                     "title": "",
                     "artist": "",
@@ -199,34 +315,82 @@ async def poll_loop():
                     "source": "",
                 }
 
+            # Report media source changes.
             if data["source"] != last_source:
+
                 print(
                     "Now watching source:",
                     data["source"] or "(none)"
                 )
+
                 last_source = data["source"]
 
+            # Update shared state safely.
             with lock:
                 state.update(data)
 
+            # Successful polling resets the failure counter.
+            consecutive_failures = 0
+
         except Exception as e:
+
+            if shutdown_event.is_set():
+                break
+
             print("Polling error:", e)
+
             clear_state()
             last_source = None
 
-        await asyncio.sleep(POLL_INTERVAL)
+            consecutive_failures += 1
 
+            print(
+                f"Consecutive polling failures: "
+                f"{consecutive_failures}/{MAX_POLL_FAILURES}"
+            )
+
+            # Reinitialize Windows' media manager.
+            if consecutive_failures >= MAX_POLL_FAILURES:
+
+                print(
+                    "Too many consecutive failures. "
+                    "Reinitializing media manager..."
+                )
+
+                manager = None
+                consecutive_failures = 0
+
+        # Interruptible polling delay.
+        await wait_or_shutdown(POLL_INTERVAL)
+
+    clear_state()
+    print("Media polling stopped.")
+
+
+# ============================================================
+# HTTP Server
+# ============================================================
 
 class Handler(BaseHTTPRequestHandler):
 
     def send_body(self, status, body, content_type):
+
         self.send_response(status)
 
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+
+        self.send_header(
+            "X-Content-Type-Options",
+            "nosniff"
+        )
+
+        self.send_header(
+            "X-Frame-Options",
+            "DENY"
+        )
+
         self.send_header(
             "Content-Security-Policy",
             "default-src 'self'; "
@@ -239,11 +403,32 @@ class Handler(BaseHTTPRequestHandler):
         )
 
         self.end_headers()
-        self.wfile.write(body)
+
+        try:
+            self.wfile.write(body)
+
+        except (BrokenPipeError, ConnectionResetError):
+            # Client disconnected before receiving the response.
+            pass
 
     def do_GET(self):
 
-        if self.path == "/api":
+        # Reject requests addressed to unauthorized hosts.
+        if self.headers.get("Host", "") not in ALLOWED_HOSTS:
+
+            self.send_body(
+                403,
+                b"Forbidden",
+                "text/plain; charset=utf-8"
+            )
+
+            return
+
+        # Ignore query strings.
+        path = self.path.split("?", 1)[0]
+
+        if path == "/api":
+
             with lock:
                 body = json.dumps(state).encode("utf-8")
 
@@ -253,7 +438,8 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json; charset=utf-8"
             )
 
-        elif self.path == "/":
+        elif path == "/":
+
             self.send_body(
                 200,
                 OVERLAY_HTML.encode("utf-8"),
@@ -261,11 +447,10 @@ class Handler(BaseHTTPRequestHandler):
             )
 
         else:
-            body = b"Not Found"
 
             self.send_body(
                 404,
-                body,
+                b"Not Found",
                 "text/plain; charset=utf-8"
             )
 
@@ -277,34 +462,53 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class OverlayServer(ThreadingHTTPServer):
+
     daemon_threads = True
     allow_reuse_address = True
 
 
+# ============================================================
+# Application Entry Point
+# ============================================================
+
 def main():
-    server = OverlayServer((HOST, PORT), Handler)
+
+    server = OverlayServer(
+        (HOST, PORT),
+        Handler
+    )
 
     poll_thread = threading.Thread(
         target=lambda: asyncio.run(poll_loop()),
-        daemon=True
+        daemon=True,
+        name="MediaPollingThread"
     )
 
-    poll_thread.start()
-
-    print(f"Overlay running at http://{HOST}:{PORT}/")
-    print("Press Ctrl+C to stop.")
-
     try:
+
+        poll_thread.start()
+
+        print()
+        print("Media overlay started successfully.")
+        print(f"Address: http://{HOST}:{PORT}/")
+        print("Press Ctrl+C to stop.")
+        print()
+
         server.serve_forever(poll_interval=0.5)
 
     except KeyboardInterrupt:
+
         print("\nShutting down overlay...")
 
     finally:
+
+        # Signal the polling thread to stop immediately.
         shutdown_event.set()
-        server.shutdown()
+
+        # Close the HTTP server.
         server.server_close()
 
+        # Wait briefly for the polling thread to finish.
         poll_thread.join(timeout=3)
 
         clear_state()
